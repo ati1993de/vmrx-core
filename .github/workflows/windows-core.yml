@@ -5,6 +5,10 @@ on:
   pull_request:
     paths:
       - '.github/workflows/windows-core.yml'
+      - 'scripts/test_wallet_rpc_recovery.py'
+      - 'scripts/requirements-wallet-ci.txt'
+      - 'scripts/build_windows_icon.py'
+      - 'assets/vmrx-logo.png'
       - 'src/**'
       - 'external/**'
       - 'cmake/**'
@@ -16,6 +20,10 @@ on:
     branches: [main]
     paths:
       - '.github/workflows/windows-core.yml'
+      - 'scripts/test_wallet_rpc_recovery.py'
+      - 'scripts/requirements-wallet-ci.txt'
+      - 'scripts/build_windows_icon.py'
+      - 'assets/vmrx-logo.png'
       - 'src/**'
       - 'external/**'
       - 'cmake/**'
@@ -197,7 +205,8 @@ jobs:
       - name: Build multi-resolution Windows icon from the official transparent VMRX logo
         shell: pwsh
         run: |
-          python -m pip install --disable-pip-version-check Pillow
+          python -m pip install --disable-pip-version-check Pillow==13.0.0
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to install pinned Pillow' }
           python scripts/build_windows_icon.py
           if (-not (Test-Path assets/vmrx.ico)) { throw 'Required VMRX icon not generated' }
 
@@ -276,16 +285,22 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-      - name: Install compatible native wallet Digest auth test client
+      - name: Install pinned wallet Digest client in setup-python environment
         shell: pwsh
-        run: python -m pip install --disable-pip-version-check requests
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -m pip install --disable-pip-version-check -r scripts/requirements-wallet-ci.txt
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to install wallet Digest client' }
+          python -c "import sys, requests; assert requests.__version__ == '2.34.2'; print(sys.version.split()[0], requests.__version__)"
+          if ($LASTEXITCODE -ne 0) { throw 'Wallet Digest client import/version mismatch' }
 
       - name: Smoke-test native Windows VMRX wallet create, open, mnemonic restore
+        shell: pwsh
+        timeout-minutes: 8
         run: |
-          set -euo pipefail
-          python scripts/test_wallet_rpc_recovery.py \
-            --daemon package/core/vmrxd.exe \
-            --wallet-rpc package/core/monero-wallet-rpc.exe
+          $ErrorActionPreference = 'Stop'
+          python scripts/test_wallet_rpc_recovery.py --daemon package/core/vmrxd.exe --wallet-rpc package/core/monero-wallet-rpc.exe
+          if ($LASTEXITCODE -ne 0) { throw "Native wallet regression failed: $LASTEXITCODE" }
 
       - name: Verify Windows executable is a real PE program
         run: |
