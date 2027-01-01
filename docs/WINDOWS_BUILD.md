@@ -13,7 +13,7 @@ gh workflow run windows-core.yml -R ati1993de/vmrx-core --ref main
 gh run list -R ati1993de/vmrx-core --workflow windows-core.yml --limit 5
 ```
 
-This checks out submodules, prepares MSYS2 MinGW64, compiles the C++ VMRX Core, packages its executable and MinGW runtime dependencies, and boots it on Windows. The local RPC genesis test is followed by a live VMRX block-1 peer-sync acceptance test. The RPC smoke test **must return the VMRX genesis**
+This checks out submodules, prepares MSYS2 UCRT64, compiles the C++ VMRX Core, packages its executable and matching UCRT64 runtime dependencies, and boots it on Windows. The local RPC genesis test is followed by a live VMRX block-1 peer-sync acceptance test. The RPC smoke test **must return the VMRX genesis**
 `405baab8805904ffb7d3643a5004c43b45fc3f5f4c97e712ba4c078a384139d4`.
 
 If successful, download the Actions artifact **vmrx-windows-core-buildtest**. The archive is named `VMRX-Core-windows-x86_64-buildtest.zip`, along with SHA256SUMS.
@@ -44,7 +44,7 @@ The published v0.1.1 GUI bundle uses `core/monerod.exe`. In the newer v0.1.2-dev
 
 ## Local manual build
 
-The inherited Monero Makefile includes a `release-static-win64` target and supports MSYS2 MinGW64, but current CI uses `make release-static-win64-daemon -j2`. These are C++ builds requiring CMake, Boost, OpenSSL, ZeroMQ, libsodium, unbound, hidapi and other MSYS2 dependencies. Follow the GitHub Actions file as the versioned setup.
+The inherited Monero Makefile includes a `release-static-win64` target; the CI uses `make release-static-win64-daemon -j2` within the UCRT64 environment for Windows 10/11. MSYS2 phased out MINGW64 leaf packages; use the supported UCRT64 packages and do not mix old MINGW64 libraries with UCRT64 builds. See the [official MSYS2 migration notice](https://www.msys2.org/news/#2026-10-24-mingw64-deprecation-update). These are C++ builds requiring CMake, Boost, OpenSSL, ZeroMQ, libsodium, unbound, hidapi and other MSYS2 dependencies. Follow the GitHub Actions file as the versioned setup.
 
 This project is derived from Monero: preserve upstream copyright and license notices. The 200,000 VMRX founder premine is documented in [Founder Allocation](FOUNDER_ALLOCATION.md).
 

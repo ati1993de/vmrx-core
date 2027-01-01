@@ -141,7 +141,7 @@ jobs:
           retention-days: 14
 
   windows-core:
-    name: Native Windows Core (MSYS2 / MinGW64)
+    name: Native Windows Core (MSYS2 / UCRT64)
     runs-on: windows-2022
     timeout-minutes: 150
     defaults:
@@ -154,40 +154,45 @@ jobs:
           submodules: recursive
           persist-credentials: false
 
-      - name: Set up native 64-bit MinGW toolchain
+      - name: Set up supported native 64-bit UCRT64 toolchain
         uses: msys2/setup-msys2@v2
         with:
-          msystem: MINGW64
+          msystem: UCRT64
           update: true
           install: >-
             base-devel
             file
             git
             make
-            mingw-w64-x86_64-toolchain
-            mingw-w64-x86_64-cmake
-            mingw-w64-x86_64-boost
-            mingw-w64-x86_64-openssl
-            mingw-w64-x86_64-zeromq
-            mingw-w64-x86_64-libsodium
-            mingw-w64-x86_64-unbound
-            mingw-w64-x86_64-protobuf
-            mingw-w64-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-toolchain
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-boost
+            mingw-w64-ucrt-x86_64-openssl
+            mingw-w64-ucrt-x86_64-zeromq
+            mingw-w64-ucrt-x86_64-libsodium
+            mingw-w64-ucrt-x86_64-unbound
+            mingw-w64-ucrt-x86_64-protobuf
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-hidapi
+            mingw-w64-ucrt-x86_64-libusb
 
-      # HIDAPI and libusb are optional hardware-wallet dependencies; their
-      # former MSYS2 package names are not available on this runner.
-      # This first native build targets the daemon; USB hardware-wallet support
-      # must be configured separately if a wallet build requires it.
-
-      - name: Install pinned MSYS2 HIDAPI/libusb packages from official mirror
-        shell: msys2 {0}
+      # MSYS2 retired multiple leaf packages from MINGW64. Install all
+      # matching UCRT64 dependencies using the normal signed pacman repository.
+      - name: Verify native UCRT64 compiler and dependency provenance
         run: |
           set -euo pipefail
-          mkdir -p msys2-deps
-          curl --fail --location --retry 3 --output msys2-deps/hidapi.pkg.tar.zst https://mirror.msys2.org/mingw/mingw64/mingw-w64-x86_64-hidapi-0.15.0-2-any.pkg.tar.zst
-          curl --fail --location --retry 3 --output msys2-deps/libusb.pkg.tar.zst https://mirror.msys2.org/mingw/mingw64/mingw-w64-x86_64-libusb-1.0.30-1-any.pkg.tar.zst
-          printf '%s  %s\n' '89fb61549a437d65076a092a367fcb264fc7045ee9ebef48cd81f5a76a5588f8' 'msys2-deps/hidapi.pkg.tar.zst' '124edc26b009678a4c5e759481a364abf63ed7f2f49a53092e8bd0a47c0c0740' 'msys2-deps/libusb.pkg.tar.zst' | sha256sum -c -
-          pacman --noconfirm -U msys2-deps/hidapi.pkg.tar.zst msys2-deps/libusb.pkg.tar.zst
+          test "$MSYSTEM" = UCRT64
+          test "$MINGW_PREFIX" = /ucrt64
+          case "$(command -v x86_64-w64-mingw32-gcc)" in
+            /ucrt64/bin/*) ;;
+            *) echo "Unexpected compiler outside UCRT64"; exit 1 ;;
+          esac
+          case "$(command -v cmake)" in
+            /ucrt64/bin/*) ;;
+            *) echo "Unexpected CMake outside UCRT64"; exit 1 ;;
+          esac
+          x86_64-w64-mingw32-gcc --version
+          pacman -Q | grep '^mingw-w64-ucrt-x86_64-' | sort
 
       - name: Check independent VMRX network constants
         run: |
@@ -257,20 +262,24 @@ jobs:
             found="$(find build -type f -name "$exe" -print -quit)"
             if [ -n "$found" ]; then cp "$found" "package/core/$exe"; fi
           done
-          # Windows-native MinGW executables may need MinGW runtime DLLs.
+          # Windows-native MinGW executables may need UCRT64 runtime DLLs.
           # Recursively collect only DLLs available in this build toolchain,
           # not arbitrary files from the runner or a Monero release.
           pending=(package/core/*.exe)
           while [ "${#pending[@]}" -gt 0 ]; do
             current="${pending[0]}"
             pending=("${pending[@]:1}")
+            binary_info="$(objdump -p "$current")"
             while IFS= read -r dll; do
               [ -n "$dll" ] || continue
-              if [ -f "/mingw64/bin/$dll" ] && [ ! -f "package/core/$dll" ]; then
-                cp "/mingw64/bin/$dll" "package/core/$dll"
+              case "${dll,,}" in
+                msys-2.0.dll|cygwin1.dll) echo "Non-native POSIX runtime dependency: $dll"; exit 1 ;;
+              esac
+              if [ -f "$MINGW_PREFIX/bin/$dll" ] && [ ! -f "package/core/$dll" ]; then
+                cp "$MINGW_PREFIX/bin/$dll" "package/core/$dll"
                 pending+=("package/core/$dll")
               fi
-            done < <(objdump -p "$current" 2>/dev/null | sed -n 's/^[[:space:]]*DLL Name:[[:space:]]*//p')
+            done < <(printf '%s\n' "$binary_info" | sed -n 's/^[[:space:]]*DLL Name:[[:space:]]*//p')
           done
           find package/core -maxdepth 1 -type f -printf '%f\\n' | sort
           test -s package/core/vmrxd.exe
