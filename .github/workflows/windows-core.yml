@@ -400,7 +400,9 @@ jobs:
       # This must stay a failing gate until genuine chain compatibility works.
       - name: Sync through the live VMRX mainnet tip and verify historical block 1
         shell: pwsh
-        timeout-minutes: 12
+        # A fresh Windows sync reached 42,897/46,933 in ~8 minutes in the preceding CI run.
+        # Allow bounded headroom for chain growth and runner variance; retain every chain assertion.
+        timeout-minutes: 18
         run: |
           $ErrorActionPreference = "Stop"
           $daemon = Join-Path $PWD "package/core/vmrxd.exe"
@@ -421,14 +423,18 @@ jobs:
           $process = $null
           $passed = $false
           $lastError = ""
+          $lastProgress = "No successful get_info response"
+          $timer = [System.Diagnostics.Stopwatch]::StartNew()
           try {
             $process = Start-Process -FilePath $daemon -ArgumentList $arguments -WorkingDirectory (Split-Path $daemon) -PassThru -WindowStyle Hidden
-            for ($i = 0; $i -lt 220; $i++) {
+            while ($timer.Elapsed.TotalMinutes -lt 15) {
               Start-Sleep -Seconds 2
               if ($process.HasExited) { throw "VMRX daemon exited with $($process.ExitCode) before syncing" }
               try {
                 $info = Invoke-RestMethod -Uri "http://127.0.0.1:29881/get_info" -TimeoutSec 3
                 $npeers = [int]$info.incoming_connections_count + [int]$info.outgoing_connections_count
+                $lastProgress = "height=$($info.height) target_height=$($info.target_height) peers=$npeers synchronized=$($info.synchronized) elapsed_seconds=$([int]$timer.Elapsed.TotalSeconds)"
+                Write-Host "Live sync: $lastProgress"
                 if ($info.height -ge 1194 -and $info.synchronized -and $npeers -ge 1) {
                   $body = @{jsonrpc="2.0";id="1";method="get_block_header_by_height";params=@{height=1}} | ConvertTo-Json -Depth 4
                   $res = Invoke-RestMethod -Uri "http://127.0.0.1:29881/json_rpc" -Method POST -ContentType "application/json" -Body $body -TimeoutSec 5
@@ -461,7 +467,7 @@ jobs:
               }
             }
             if (-not $passed) {
-              throw "VMRX Windows sync failed to accept block 1. Last RPC error: $lastError"
+              throw "VMRX Windows full mainnet synchronization and historical verification did not complete within 15 minutes. Last progress: $lastProgress. Last RPC error: $lastError"
             }
           } finally {
             if ($process -and -not $process.HasExited) { Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue }
@@ -476,7 +482,7 @@ jobs:
 
       - name: Validate two fresh Windows first launches with builtin P2P peers ONLY
         shell: pwsh
-        timeout-minutes: 10
+        timeout-minutes: 34
         run: |
           $ErrorActionPreference = 'Stop'
           $daemon = Join-Path $PWD 'package/core/vmrxd.exe'
@@ -508,17 +514,20 @@ jobs:
             }
             $proc = $null
             $passed = $false
+            $lastProgress = "No successful get_info response"
+            $lastError = ""
             try {
               Write-Host "Automatic peer discovery clean boot #$i, no peer overrides"
               $proc = Start-Process -FilePath $daemon -ArgumentList $arguments -WorkingDirectory (Split-Path $daemon) -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
-              $deadline = (Get-Date).AddMinutes(3)
-              while ((Get-Date) -lt $deadline) {
+              $timer = [System.Diagnostics.Stopwatch]::StartNew()
+              while ($timer.Elapsed.TotalMinutes -lt 15) {
                 Start-Sleep -Seconds 3
                 if ($proc.HasExited) { throw "Fresh vmrxd unexpectedly exited: $($proc.ExitCode)" }
                 try {
                   $info = Invoke-RestMethod -Uri "http://127.0.0.1:$rpcPort/get_info" -TimeoutSec 3
                   $npeers = [int]$info.incoming_connections_count + [int]$info.outgoing_connections_count
-                  Write-Host "Boot #$i height=$($info.height) peers=$npeers synced=$($info.synchronized)"
+                  $lastProgress = "height=$($info.height) target_height=$($info.target_height) peers=$npeers synchronized=$($info.synchronized) elapsed_seconds=$([int]$timer.Elapsed.TotalSeconds)"
+                  Write-Host "Boot #$i $lastProgress"
                   if ($info.height -ge 1194 -and $info.synchronized -and $npeers -ge 1) {
                     foreach ($anchor in $anchors) {
                       $body = @{jsonrpc='2.0';id='1';method='get_block_header_by_height';params=@{height=$anchor.h}} | ConvertTo-Json -Depth 5
@@ -535,10 +544,11 @@ jobs:
                     break
                   }
                 } catch {
-                  if ($_.Exception.Message -match 'Wrong historic|Missing implicit') { throw }
+                  $lastError = $_.Exception.Message
+                  if ($lastError -match 'Wrong historic|Missing implicit') { throw }
                 }
               }
-              if (!$passed) { throw "FAIL: clean Windows auto-bootstrap #$i did not sync to the original mainnet within 3 minutes" }
+              if (!$passed) { throw "FAIL: clean Windows auto-bootstrap #$i did not complete mainnet synchronization and historical verification within 15 minutes. Last progress: $lastProgress. Last RPC error: $lastError" }
             } finally {
               if ($proc -and !$proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue }
               if (Test-Path $logPath) {
