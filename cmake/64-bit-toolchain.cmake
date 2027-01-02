@@ -39,7 +39,13 @@ set (CMAKE_LINKER ld CACHE FILEPATH "" FORCE)
 #set (CMAKE_RANLIB ${GCC_PREFIX}-gcc-ranlib CACHE FILEPATH "" FORCE)
 set (CMAKE_RC_COMPILER windres)
 
-set (CMAKE_FIND_ROOT_PATH "${MSYS2_FOLDER}/mingw64")
+# MINGW64 is retained for existing/manual toolchains; current Windows CI
+# selects UCRT64. Never combine static libraries or DLLs across CRTs.
+if ("$ENV{MSYSTEM}" STREQUAL "UCRT64")
+  set (CMAKE_FIND_ROOT_PATH "${MSYS2_FOLDER}/ucrt64")
+else()
+  set (CMAKE_FIND_ROOT_PATH "${MSYS2_FOLDER}/mingw64")
+endif()
 
 # Ensure cmake doesn't find things in the wrong places
 set (CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER) # Find programs on host

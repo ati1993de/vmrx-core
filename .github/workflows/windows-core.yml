@@ -5,6 +5,10 @@ on:
   pull_request:
     paths:
       - '.github/workflows/windows-core.yml'
+      - 'scripts/test_wallet_rpc_recovery.py'
+      - 'scripts/requirements-wallet-ci.txt'
+      - 'scripts/build_windows_icon.py'
+      - 'assets/vmrx-logo.png'
       - 'src/**'
       - 'external/**'
       - 'cmake/**'
@@ -16,6 +20,10 @@ on:
     branches: [main]
     paths:
       - '.github/workflows/windows-core.yml'
+      - 'scripts/test_wallet_rpc_recovery.py'
+      - 'scripts/requirements-wallet-ci.txt'
+      - 'scripts/build_windows_icon.py'
+      - 'assets/vmrx-logo.png'
       - 'src/**'
       - 'external/**'
       - 'cmake/**'
@@ -133,7 +141,7 @@ jobs:
           retention-days: 14
 
   windows-core:
-    name: Native Windows Core (MSYS2 / MinGW64)
+    name: Native Windows Core (MSYS2 / UCRT64)
     runs-on: windows-2022
     timeout-minutes: 150
     defaults:
@@ -146,40 +154,45 @@ jobs:
           submodules: recursive
           persist-credentials: false
 
-      - name: Set up native 64-bit MinGW toolchain
+      - name: Set up supported native 64-bit UCRT64 toolchain
         uses: msys2/setup-msys2@v2
         with:
-          msystem: MINGW64
+          msystem: UCRT64
           update: true
           install: >-
             base-devel
             file
             git
             make
-            mingw-w64-x86_64-toolchain
-            mingw-w64-x86_64-cmake
-            mingw-w64-x86_64-boost
-            mingw-w64-x86_64-openssl
-            mingw-w64-x86_64-zeromq
-            mingw-w64-x86_64-libsodium
-            mingw-w64-x86_64-unbound
-            mingw-w64-x86_64-protobuf
-            mingw-w64-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-toolchain
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-boost
+            mingw-w64-ucrt-x86_64-openssl
+            mingw-w64-ucrt-x86_64-zeromq
+            mingw-w64-ucrt-x86_64-libsodium
+            mingw-w64-ucrt-x86_64-unbound
+            mingw-w64-ucrt-x86_64-protobuf
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-hidapi
+            mingw-w64-ucrt-x86_64-libusb
 
-      # HIDAPI and libusb are optional hardware-wallet dependencies; their
-      # former MSYS2 package names are not available on this runner.
-      # This first native build targets the daemon; USB hardware-wallet support
-      # must be configured separately if a wallet build requires it.
-
-      - name: Install pinned MSYS2 HIDAPI/libusb packages from official mirror
-        shell: msys2 {0}
+      # MSYS2 retired multiple leaf packages from MINGW64. Install all
+      # matching UCRT64 dependencies using the normal signed pacman repository.
+      - name: Verify native UCRT64 compiler and dependency provenance
         run: |
           set -euo pipefail
-          mkdir -p msys2-deps
-          curl --fail --location --retry 3 --output msys2-deps/hidapi.pkg.tar.zst https://mirror.msys2.org/mingw/mingw64/mingw-w64-x86_64-hidapi-0.15.0-2-any.pkg.tar.zst
-          curl --fail --location --retry 3 --output msys2-deps/libusb.pkg.tar.zst https://mirror.msys2.org/mingw/mingw64/mingw-w64-x86_64-libusb-1.0.30-1-any.pkg.tar.zst
-          printf '%s  %s\n' '89fb61549a437d65076a092a367fcb264fc7045ee9ebef48cd81f5a76a5588f8' 'msys2-deps/hidapi.pkg.tar.zst' '124edc26b009678a4c5e759481a364abf63ed7f2f49a53092e8bd0a47c0c0740' 'msys2-deps/libusb.pkg.tar.zst' | sha256sum -c -
-          pacman --noconfirm -U msys2-deps/hidapi.pkg.tar.zst msys2-deps/libusb.pkg.tar.zst
+          test "$MSYSTEM" = UCRT64
+          test "$MINGW_PREFIX" = /ucrt64
+          case "$(command -v x86_64-w64-mingw32-gcc)" in
+            /ucrt64/bin/*) ;;
+            *) echo "Unexpected compiler outside UCRT64"; exit 1 ;;
+          esac
+          case "$(command -v cmake)" in
+            /ucrt64/bin/*) ;;
+            *) echo "Unexpected CMake outside UCRT64"; exit 1 ;;
+          esac
+          x86_64-w64-mingw32-gcc --version
+          pacman -Q | grep '^mingw-w64-ucrt-x86_64-' | sort
 
       - name: Check independent VMRX network constants
         run: |
@@ -197,7 +210,8 @@ jobs:
       - name: Build multi-resolution Windows icon from the official transparent VMRX logo
         shell: pwsh
         run: |
-          python -m pip install --disable-pip-version-check Pillow
+          python -m pip install --disable-pip-version-check Pillow==13.0.0
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to install pinned Pillow' }
           python scripts/build_windows_icon.py
           if (-not (Test-Path assets/vmrx.ico)) { throw 'Required VMRX icon not generated' }
 
@@ -248,20 +262,24 @@ jobs:
             found="$(find build -type f -name "$exe" -print -quit)"
             if [ -n "$found" ]; then cp "$found" "package/core/$exe"; fi
           done
-          # Windows-native MinGW executables may need MinGW runtime DLLs.
+          # Windows-native MinGW executables may need UCRT64 runtime DLLs.
           # Recursively collect only DLLs available in this build toolchain,
           # not arbitrary files from the runner or a Monero release.
           pending=(package/core/*.exe)
           while [ "${#pending[@]}" -gt 0 ]; do
             current="${pending[0]}"
             pending=("${pending[@]:1}")
+            binary_info="$(objdump -p "$current")"
             while IFS= read -r dll; do
               [ -n "$dll" ] || continue
-              if [ -f "/mingw64/bin/$dll" ] && [ ! -f "package/core/$dll" ]; then
-                cp "/mingw64/bin/$dll" "package/core/$dll"
+              case "${dll,,}" in
+                msys-2.0.dll|cygwin1.dll) echo "Non-native POSIX runtime dependency: $dll"; exit 1 ;;
+              esac
+              if [ -f "$MINGW_PREFIX/bin/$dll" ] && [ ! -f "package/core/$dll" ]; then
+                cp "$MINGW_PREFIX/bin/$dll" "package/core/$dll"
                 pending+=("package/core/$dll")
               fi
-            done < <(objdump -p "$current" 2>/dev/null | sed -n 's/^[[:space:]]*DLL Name:[[:space:]]*//p')
+            done < <(printf '%s\n' "$binary_info" | sed -n 's/^[[:space:]]*DLL Name:[[:space:]]*//p')
           done
           find package/core -maxdepth 1 -type f -printf '%f\\n' | sort
           test -s package/core/vmrxd.exe
@@ -276,16 +294,22 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-      - name: Install compatible native wallet Digest auth test client
+      - name: Install pinned wallet Digest client in setup-python environment
         shell: pwsh
-        run: python -m pip install --disable-pip-version-check requests
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -m pip install --disable-pip-version-check -r scripts/requirements-wallet-ci.txt
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to install wallet Digest client' }
+          python -c "import sys, requests; assert requests.__version__ == '2.34.2'; print(sys.version.split()[0], requests.__version__)"
+          if ($LASTEXITCODE -ne 0) { throw 'Wallet Digest client import/version mismatch' }
 
       - name: Smoke-test native Windows VMRX wallet create, open, mnemonic restore
+        shell: pwsh
+        timeout-minutes: 8
         run: |
-          set -euo pipefail
-          python scripts/test_wallet_rpc_recovery.py \
-            --daemon package/core/vmrxd.exe \
-            --wallet-rpc package/core/monero-wallet-rpc.exe
+          $ErrorActionPreference = 'Stop'
+          python scripts/test_wallet_rpc_recovery.py --daemon package/core/vmrxd.exe --wallet-rpc package/core/monero-wallet-rpc.exe
+          if ($LASTEXITCODE -ne 0) { throw "Native wallet regression failed: $LASTEXITCODE" }
 
       - name: Verify Windows executable is a real PE program
         run: |
@@ -376,7 +400,9 @@ jobs:
       # This must stay a failing gate until genuine chain compatibility works.
       - name: Sync through the live VMRX mainnet tip and verify historical block 1
         shell: pwsh
-        timeout-minutes: 12
+        # A fresh Windows sync reached 42,897/46,933 in ~8 minutes in the preceding CI run.
+        # Allow bounded headroom for chain growth and runner variance; retain every chain assertion.
+        timeout-minutes: 18
         run: |
           $ErrorActionPreference = "Stop"
           $daemon = Join-Path $PWD "package/core/vmrxd.exe"
@@ -397,14 +423,18 @@ jobs:
           $process = $null
           $passed = $false
           $lastError = ""
+          $lastProgress = "No successful get_info response"
+          $timer = [System.Diagnostics.Stopwatch]::StartNew()
           try {
             $process = Start-Process -FilePath $daemon -ArgumentList $arguments -WorkingDirectory (Split-Path $daemon) -PassThru -WindowStyle Hidden
-            for ($i = 0; $i -lt 220; $i++) {
+            while ($timer.Elapsed.TotalMinutes -lt 15) {
               Start-Sleep -Seconds 2
               if ($process.HasExited) { throw "VMRX daemon exited with $($process.ExitCode) before syncing" }
               try {
                 $info = Invoke-RestMethod -Uri "http://127.0.0.1:29881/get_info" -TimeoutSec 3
                 $npeers = [int]$info.incoming_connections_count + [int]$info.outgoing_connections_count
+                $lastProgress = "height=$($info.height) target_height=$($info.target_height) peers=$npeers synchronized=$($info.synchronized) elapsed_seconds=$([int]$timer.Elapsed.TotalSeconds)"
+                Write-Host "Live sync: $lastProgress"
                 if ($info.height -ge 1194 -and $info.synchronized -and $npeers -ge 1) {
                   $body = @{jsonrpc="2.0";id="1";method="get_block_header_by_height";params=@{height=1}} | ConvertTo-Json -Depth 4
                   $res = Invoke-RestMethod -Uri "http://127.0.0.1:29881/json_rpc" -Method POST -ContentType "application/json" -Body $body -TimeoutSec 5
@@ -437,7 +467,7 @@ jobs:
               }
             }
             if (-not $passed) {
-              throw "VMRX Windows sync failed to accept block 1. Last RPC error: $lastError"
+              throw "VMRX Windows full mainnet synchronization and historical verification did not complete within 15 minutes. Last progress: $lastProgress. Last RPC error: $lastError"
             }
           } finally {
             if ($process -and -not $process.HasExited) { Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue }
@@ -452,7 +482,7 @@ jobs:
 
       - name: Validate two fresh Windows first launches with builtin P2P peers ONLY
         shell: pwsh
-        timeout-minutes: 10
+        timeout-minutes: 34
         run: |
           $ErrorActionPreference = 'Stop'
           $daemon = Join-Path $PWD 'package/core/vmrxd.exe'
@@ -484,17 +514,20 @@ jobs:
             }
             $proc = $null
             $passed = $false
+            $lastProgress = "No successful get_info response"
+            $lastError = ""
             try {
               Write-Host "Automatic peer discovery clean boot #$i, no peer overrides"
               $proc = Start-Process -FilePath $daemon -ArgumentList $arguments -WorkingDirectory (Split-Path $daemon) -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
-              $deadline = (Get-Date).AddMinutes(3)
-              while ((Get-Date) -lt $deadline) {
+              $timer = [System.Diagnostics.Stopwatch]::StartNew()
+              while ($timer.Elapsed.TotalMinutes -lt 15) {
                 Start-Sleep -Seconds 3
                 if ($proc.HasExited) { throw "Fresh vmrxd unexpectedly exited: $($proc.ExitCode)" }
                 try {
                   $info = Invoke-RestMethod -Uri "http://127.0.0.1:$rpcPort/get_info" -TimeoutSec 3
                   $npeers = [int]$info.incoming_connections_count + [int]$info.outgoing_connections_count
-                  Write-Host "Boot #$i height=$($info.height) peers=$npeers synced=$($info.synchronized)"
+                  $lastProgress = "height=$($info.height) target_height=$($info.target_height) peers=$npeers synchronized=$($info.synchronized) elapsed_seconds=$([int]$timer.Elapsed.TotalSeconds)"
+                  Write-Host "Boot #$i $lastProgress"
                   if ($info.height -ge 1194 -and $info.synchronized -and $npeers -ge 1) {
                     foreach ($anchor in $anchors) {
                       $body = @{jsonrpc='2.0';id='1';method='get_block_header_by_height';params=@{height=$anchor.h}} | ConvertTo-Json -Depth 5
@@ -511,10 +544,11 @@ jobs:
                     break
                   }
                 } catch {
-                  if ($_.Exception.Message -match 'Wrong historic|Missing implicit') { throw }
+                  $lastError = $_.Exception.Message
+                  if ($lastError -match 'Wrong historic|Missing implicit') { throw }
                 }
               }
-              if (!$passed) { throw "FAIL: clean Windows auto-bootstrap #$i did not sync to the original mainnet within 3 minutes" }
+              if (!$passed) { throw "FAIL: clean Windows auto-bootstrap #$i did not complete mainnet synchronization and historical verification within 15 minutes. Last progress: $lastProgress. Last RPC error: $lastError" }
             } finally {
               if ($proc -and !$proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue }
               if (Test-Path $logPath) {

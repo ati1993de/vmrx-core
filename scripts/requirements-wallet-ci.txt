@@ -1,0 +1,7 @@
+# Exact Python 3.12 Digest client dependencies from the successful native
+# Linux and Windows recovery test (Actions run 40190734788).
+requests==2.34.2
+urllib3==2.8.0
+idna==3.20
+charset_normalizer==3.5.2
+certifi==2026.10.23

@@ -21,6 +21,9 @@ import requests
 import urllib.error
 
 GENESIS = "405baab8805904ffb7d3643a5004c43b45fc3f5f4c97e712ba4c078a384139d4"
+# Wallet key derivation and encrypted file handling can exceed a short RPC
+# readiness deadline on shared CI runners. A mutating call is never retried.
+WALLET_FILE_TIMEOUT = 60
 
 
 class NativeWalletDigestAuthHandler(urllib.request.HTTPDigestAuthHandler):
@@ -59,8 +62,8 @@ def rpc(url, method, params=None, opener=None, timeout=6):
             if response.status_code != 200:
                 raise RuntimeError(f"RPC {method} HTTP {response.status_code} (authenticated session)")
             data = response.json()
-        except requests.RequestException:
-            raise RuntimeError(f"RPC {method} transport failed") from None
+        except requests.RequestException as exc:
+            raise RuntimeError(f"RPC {method} transport failed ({type(exc).__name__})") from None
         except ValueError:
             raise RuntimeError(f"RPC {method} invalid JSON response") from None
     else:
@@ -87,21 +90,13 @@ def curl_digest_probe(url: str, username: str, password: str) -> str:
     config = f'digest\nuser = "{username}:{password}"\n'
     try:
         completed = subprocess.run(
-            ["curl", "--config", "-", "--silent", "--show-error", "--max-time", "8",
-             "--trace-ascii", "-", "--output", os.devnull, "--write-out", "CURL_STATUS:%{http_code}",
+            ["curl", "--config", "-", "--noproxy", "*", "--silent", "--show-error", "--max-time", "8",
+             "--output", os.devnull, "--write-out", "CURL_STATUS:%{http_code}",
              "--header", "Content-Type: application/json", "--data-binary", body, url],
             input=config, capture_output=True, text=True, timeout=12, check=False)
         import re
-        trace = completed.stdout
-        match = re.search(r"Authorization: Digest ([^\r\n]+)", trace, re.IGNORECASE)
-        header_shape = "unavailable"
-        if match:
-            # Report ONLY field names, never digest response, nonce,
-            # cnonce, username, credentials, or entire header.
-            names = re.findall(r"(?:^|,)\s*([A-Za-z_]+)\s*=", match.group(1))
-            header_shape = ",".join(names)
-        status = re.search(r"CURL_STATUS:(\d{3})", trace)
-        return f"curl exit={completed.returncode}, HTTP={status.group(1) if status else '?'}, field names={header_shape}"
+        status = re.search(r"CURL_STATUS:(\d{3})", completed.stdout)
+        return f"curl exit={completed.returncode}, HTTP={status.group(1) if status else '?'}"
     except (OSError, subprocess.TimeoutExpired):
         return "curl probe transport failed"
 
@@ -145,6 +140,7 @@ def run(daemon_binary: Path, wallet_binary: Path):
         ], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL, creationflags=flags)
         wallet = None
+        session = None
         try:
             got = wait_ready(lambda: rpc(daemon_url, "get_block_header_by_height", {"height": 0}), daemon)
             observed = got["block_header"]["hash"]
@@ -161,7 +157,8 @@ def run(daemon_binary: Path, wallet_binary: Path):
             session = requests.Session()
             session.trust_env = False  # absolutely no HTTP/HTTPS proxy for local secret wallet RPC
             session.auth = requests.auth.HTTPDigestAuth(user, password)
-            call = lambda method, params=None: rpc(wallet_url, method, params, session)
+            def call(method, params=None, timeout=6):
+                return rpc(wallet_url, method, params, session, timeout=timeout)
             # An unauthenticated request may receive an HTTP 401, before the
             # wallet engine is ready. Only get_version is wallet-independent.
             try:
@@ -169,10 +166,12 @@ def run(daemon_binary: Path, wallet_binary: Path):
             except RuntimeError:
                 print("Digest interoperability diagnostic: " + curl_digest_probe(wallet_url, user, password), flush=True)
                 try:
-                    probe = requests.post(wallet_url,
-                        json={"jsonrpc": "2.0", "id": "requests-digest", "method": "get_version"},
-                        auth=requests.auth.HTTPDigestAuth(user, password), timeout=8)
-                    print(f"Independent requests Digest diagnostic: HTTP={probe.status_code}", flush=True)
+                    with requests.Session() as diagnostic:
+                        diagnostic.trust_env = False
+                        probe = diagnostic.post(wallet_url,
+                            json={"jsonrpc": "2.0", "id": "requests-digest", "method": "get_version"},
+                            auth=requests.auth.HTTPDigestAuth(user, password), timeout=8)
+                        print(f"Independent requests Digest diagnostic: HTTP={probe.status_code}", flush=True)
                 except ImportError:
                     print("Independent requests Digest probe unavailable", flush=True)
                 except Exception:
@@ -180,31 +179,31 @@ def run(daemon_binary: Path, wallet_binary: Path):
                 raise
             call("create_wallet", {"filename": "test_original",
                                    "password": "test-password-only-no-funds",
-                                   "language": "English"})
+                                   "language": "English"}, timeout=WALLET_FILE_TIMEOUT)
             address1 = call("get_address", {"account_index": 0})["address"]
             seed = call("query_key", {"key_type": "mnemonic"})["key"]
             view_key = call("query_key", {"key_type": "view_key"})["key"]
             if len(seed.split()) not in (24, 25):
                 raise RuntimeError("Wallet seed has unexpected word count")
-            call("store")
-            call("close_wallet", {"autosave_current": True})
+            call("store", timeout=WALLET_FILE_TIMEOUT)
+            call("close_wallet", {"autosave_current": True}, timeout=WALLET_FILE_TIMEOUT)
             call("open_wallet", {"filename": "test_original",
-                                 "password": "test-password-only-no-funds"})
+                                 "password": "test-password-only-no-funds"}, timeout=WALLET_FILE_TIMEOUT)
             opened = call("get_address", {"account_index": 0})["address"]
             if opened != address1:
                 raise RuntimeError("Wallet re-open returned different address")
-            call("close_wallet", {"autosave_current": True})
+            call("close_wallet", {"autosave_current": True}, timeout=WALLET_FILE_TIMEOUT)
             result = call("restore_deterministic_wallet", {
                 "filename": "test_restored", "password": "different-test-password",
                 "seed": seed, "seed_offset": "", "restore_height": 0,
                 "language": "English",
-            })
+            }, timeout=WALLET_FILE_TIMEOUT)
             address2 = result.get("address") or call("get_address", {"account_index": 0})["address"]
             view_key2 = call("query_key", {"key_type": "view_key"})["key"]
             if address1 != address2 or view_key != view_key2:
                 raise RuntimeError("CRITICAL: newly generated wallet seed restoration mismatch")
-            call("store")
-            call("close_wallet", {"autosave_current": True})
+            call("store", timeout=WALLET_FILE_TIMEOUT)
+            call("close_wallet", {"autosave_current": True}, timeout=WALLET_FILE_TIMEOUT)
             keys = (wallets / "test_original.keys", wallets / "test_restored.keys")
             if not all(p.is_file() and p.stat().st_size > 100 for p in keys):
                 raise RuntimeError("Encrypted wallet .keys files were not saved")
@@ -212,6 +211,8 @@ def run(daemon_binary: Path, wallet_binary: Path):
             print("PASS: encrypted keys files present, wallet reopened, daemon genesis matched")
             print("LIMITATION: no funded/spend transaction, historic founder recovery, or independent audit tested")
         finally:
+            if session is not None:
+                session.close()
             if wallet and wallet.poll() is None:
                 wallet.terminate()
                 try:
